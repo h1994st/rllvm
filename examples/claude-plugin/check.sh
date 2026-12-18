@@ -202,20 +202,26 @@ problems = []
 for skill in sorted((plugin / "skills").glob("*/SKILL.md")):
     text = skill.read_text().split("\n---\n", 1)[1]
     fenced = re.findall(r"```\w*\n(.*?)```", text, re.S)
-    spans = re.findall(r"`([^`\n]+)`", re.sub(r"```.*?```", "", text, flags=re.S))
-    spans += [line.split("#")[0] for block in fenced for line in block.splitlines()]
-    for span in spans:
+    # A table row's flags belong to the query its Tool cell names first.
+    spans = []
+    for line in re.sub(r"```.*?```", "", text, flags=re.S).splitlines():
+        query = re.match(r"\s*`([a-z_]+)`", line.split("|")[-2]) if line.startswith("|") else None
+        query = ("rllvm-query", query.group(1).replace("_", "-")) if query else None
+        spans += [(span, query) for span in re.findall(r"`([^`\n]+)`", line)]
+    spans += [(line.split("#")[0], None) for block in fenced for line in block.splitlines()]
+    for span, query in spans:
         command = re.search(r"(?<![\w-])(rllvm-[a-z-]+)(?: ([a-z]+)\b)?", span)
+        command = command.groups() if command else query
         for flag in re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*", span):
             # Other tools' flags (`cmake --build`) are documented in the README.
-            where = readme + (help_text(*command.groups()) if command else "")
+            where = readme + (help_text(*command) if command else "")
             if flag not in where:
                 problems.append(f"{skill.parent.name}: {flag} in `{span}`")
         for package in re.findall(r"(?:brew|cargo|apt) install ([^;]+)", span):
             for name in package.split():
                 if not name.startswith("-") and name not in readme:
                     problems.append(f"{skill.parent.name}: package {name}")
-    for span in spans:
+    for span, _ in spans:
         for var in re.findall(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b", span):
             if not var.startswith("CLAUDE_") and var not in readme:
                 problems.append(f"{skill.parent.name}: {var} is not in the README")
