@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -3437,13 +3438,16 @@ fn copy_dir_all(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Copy the cargo fixture somewhere writable and build it under the wrapper.
-fn build_cargo_fixture(tmp: &TempDir) -> PathBuf {
+///
+/// Returns the files cargo reports for each target name. Cargo changes where
+/// its build directory puts artifacts, so tests do not look for them by path.
+fn build_cargo_fixture(tmp: &TempDir) -> HashMap<String, Vec<PathBuf>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/cargo_fixture");
     let root = tmp.path().join("cargo_fixture");
     copy_dir_all(&fixture, &root).expect("failed to copy the cargo fixture");
 
     let output = Command::new("cargo")
-        .arg("build")
+        .args(["build", "--message-format=json"])
         .current_dir(&root)
         .env("RUSTC_WRAPPER", cargo_bin("rllvm-rustc"))
         .env("RLLVM_CONFIG", shared_config_path())
@@ -3457,7 +3461,24 @@ fn build_cargo_fixture(tmp: &TempDir) -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    root
+    let mut artifacts = HashMap::new();
+    for line in output.stdout.split(|&byte| byte == b'\n') {
+        let Ok(message) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message["reason"] != "compiler-artifact" {
+            continue;
+        }
+        let name = message["target"]["name"].as_str().unwrap().to_owned();
+        let files = message["filenames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| PathBuf::from(file.as_str().unwrap()))
+            .collect();
+        artifacts.insert(name, files);
+    }
+    artifacts
 }
 
 /// #85: under cargo the wrapper produced nothing and reported success.
@@ -3472,11 +3493,11 @@ fn build_cargo_fixture(tmp: &TempDir) -> PathBuf {
 #[test]
 fn cargo_build_embeds_bitcode_for_bin_and_lib() {
     let tmp = TempDir::new().unwrap();
-    let root = build_cargo_fixture(&tmp);
-    let exe = root.join("target/debug/myapp");
+    let artifacts = build_cargo_fixture(&tmp);
+    let exe = &artifacts["myapp"][0];
     assert!(exe.exists(), "cargo did not produce the binary");
 
-    let paths = rllvm_core::utils::extract_bitcode_filepaths_from_object_file(&exe)
+    let paths = rllvm_core::utils::extract_bitcode_filepaths_from_object_file(exe)
         .expect("the cargo-built binary carries no rllvm section");
     let names: Vec<String> = paths
         .iter()
@@ -3495,7 +3516,7 @@ fn cargo_build_embeds_bitcode_for_bin_and_lib() {
 
     let bitcode = tmp.path().join("whole.bc");
     let output = rllvm("rllvm-get-bc")
-        .arg(&exe)
+        .arg(exe)
         .arg("-o")
         .arg(&bitcode)
         .output()
@@ -3507,21 +3528,14 @@ fn cargo_build_embeds_bitcode_for_bin_and_lib() {
     );
     assert_bitcode_magic(&bitcode);
 
-    let rlib = fs::read_dir(root.join("target/debug/deps"))
-        .expect("no deps directory")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.extension().is_some_and(|ext| ext == "rlib")
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("libmylib-"))
-        })
+    let rlib = artifacts["mylib"]
+        .iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "rlib"))
         .expect("mylib rlib not found");
 
     let bitcode = tmp.path().join("mylib.bc");
     let output = rllvm("rllvm-get-bc")
-        .arg(&rlib)
+        .arg(rlib)
         .arg("-o")
         .arg(&bitcode)
         .output()
