@@ -78,10 +78,17 @@ jobs:
           # `pages.yml` renders the site, and `tap-bump.yml` only runs on a
           # published release. They are named one by one rather than globbed as
           # `.github/workflows/*`, which would exempt this file as well.
+          #
+          # The claude-plugin example checks the plugin's Markdown against
+          # README.md, so a change to either runs it.
           code=false
           while IFS= read -r file; do
             [ -n "$file" ] || continue
             case "$file" in
+              README.md | plugins/*)
+                code=true
+                break
+                ;;
               *.md | site/* | LICENSE) ;;
               .github/workflows/pages.yml | .github/workflows/tap-bump.yml) ;;
               *)
